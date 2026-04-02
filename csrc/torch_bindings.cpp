@@ -324,6 +324,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor? qzeros_or_none, bool inplace) -> Tensor");
   // conditionally compiled so impl registrations are in source file
 
+  // CUTLASS w8a16 block-scaled FP8 GEMM (weight-only quantization)
+  ops.def(
+      "cutlass_w8a16_fp8_mm("
+      "   Tensor! out,"
+      "   Tensor a,"
+      "   Tensor b,"
+      "   Tensor b_scales,"
+      "   int group_size"
+      ") -> ()");
+
   // CUTLASS w4a8 GEMM
   ops.def(
       "cutlass_w4a8_mm("

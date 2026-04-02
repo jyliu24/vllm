@@ -594,6 +594,20 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   endif()
 
   #
+  # W8A16 block-scaled FP8 GEMM (weight-only quantization) — sm100 only
+  #
+  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND SCALED_MM_ARCHS)
+    set(SRCS "csrc/quantization/w8a16/w8a16_fp8_gemm_entry.cu")
+    set_gencode_flags_for_srcs(
+      SRCS "${SRCS}"
+      CUDA_ARCHS "${SCALED_MM_ARCHS}")
+    list(APPEND VLLM_EXT_SRC "${SRCS}")
+    message(STATUS "Building W8A16 FP8 kernels for archs: ${SCALED_MM_ARCHS}")
+  else()
+    message(STATUS "Not building W8A16 FP8 kernels (requires sm100+ and CUDA >= 12.8)")
+  endif()
+
+  #
   # For the cutlass_scaled_mm kernels we want to build the c2x (CUTLASS 2.x)
   # kernels for the remaining archs that are not already built for 3x.
   # (Build 8.9 for FP8)

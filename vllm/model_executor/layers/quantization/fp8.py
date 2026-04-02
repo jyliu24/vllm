@@ -53,6 +53,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     apply_fi_trtllm_fp8_per_tensor_moe,
 )
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+    W8A16BlockFp8LinearOp,
     W8A8BlockFp8LinearOp,
     create_fp8_input_scale,
     create_fp8_scale_parameter,
@@ -114,10 +115,16 @@ class Fp8Config(QuantizationConfig):
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
         weight_block_size: list[int] | None = None,
+        weight_only: bool = False,
     ) -> None:
         super().__init__()
 
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
+        self.weight_only = weight_only
+        if weight_only and weight_block_size is None:
+            raise ValueError(
+                "weight_only=True requires weight_block_size to be set"
+            )
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -173,11 +180,13 @@ class Fp8Config(QuantizationConfig):
             ignored_layers = cls.get_from_keys_or(
                 config, ["modules_to_not_convert"], None
             )
+        weight_only = cls.get_from_keys_or(config, ["weight_only"], False)
         return cls(
             is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized,
             activation_scheme=activation_scheme,
             ignored_layers=ignored_layers,
             weight_block_size=weight_block_size,
+            weight_only=weight_only,
         )
 
     def get_quant_method(
@@ -302,6 +311,11 @@ class Fp8LinearMethod(LinearMethodBase):
         self.weight_block_size = self.quant_config.weight_block_size
         self.block_quant = self.weight_block_size is not None
         self.act_q_static = self.quant_config.activation_scheme == "static"
+
+        if self.quant_config.weight_only and self.block_quant:
+            self.w8a16_block_fp8_linear = W8A16BlockFp8LinearOp(
+                weight_block_size=self.weight_block_size,
+            )
 
         if self.block_quant:
             assert not self.act_q_static
@@ -455,6 +469,15 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        # W8A16 weight-only path: no activation quantization
+        if self.quant_config.weight_only and self.block_quant:
+            return self.w8a16_block_fp8_linear.apply(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale_inv,
+                bias=bias,
+            )
+
         # if batch invariant mode is enabled, prefer DeepGEMM FP8 path
         # we will use BF16 dequant when DeepGEMM is not supported.
         if vllm_is_batch_invariant():
