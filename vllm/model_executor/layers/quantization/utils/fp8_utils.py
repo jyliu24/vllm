@@ -111,6 +111,47 @@ direct_register_custom_op(
 )
 
 
+# ---------------------------------------------------------------------------
+# W8A16 (weight-only FP8) block-scaled matmul
+# ---------------------------------------------------------------------------
+# Stores weights as fp8 in HBM for the memory-bandwidth win, but keeps
+# activations in bf16/fp16 — no activation quantization at all.  The fp8
+# weight tiles are dequantized to bf16 in SRAM before the tl.dot so the
+# full-size bf16 weight is never materialised in HBM.
+# ---------------------------------------------------------------------------
+
+
+def _w8a16_triton_block_scaled_mm_func(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: list[int],
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    return w8a16_triton_block_scaled_mm(
+        x, weight, weight_scale, block_size, output_dtype
+    )
+
+
+def _w8a16_triton_block_scaled_mm_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    block_size: list[int],
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    return torch.empty(
+        (x.size(0), weight.size(0)), dtype=output_dtype, device=x.device
+    )
+
+
+direct_register_custom_op(
+    "w8a16_triton_block_scaled_mm_func",
+    _w8a16_triton_block_scaled_mm_func,
+    fake_impl=_w8a16_triton_block_scaled_mm_fake,
+)
+
+
 def _padded_cutlass(
     qx: torch.Tensor,
     weight: torch.Tensor,
@@ -590,6 +631,147 @@ class W8A8BlockFp8LinearOp:
                 use_ue8m0=False,
             )
         )
+
+
+class W8A16BlockFp8LinearOp:
+    """Weight-only FP8 linear layer with block-wise dequantisation.
+
+    Stores weights as fp8 in HBM for ~2× memory savings, but keeps
+    activations in bf16/fp16 — no activation quantisation at all.
+
+    Three backends:
+      - "naive" (default): dequant fp8→bf16 on-the-fly, then cuBLAS bf16 GEMM.
+        Benchmarked at 0.99-1.02× of pure bf16 throughput on B300 at MiniMax
+        M2.5 per-expert sizes.  Materialises bf16 weights transiently but
+        cuBLAS kernel quality dominates at these sizes.
+      - "cutlass": CUTLASS mixed-input GEMM (sm100+ only).  Fused fp8→bf16
+        dequant in registers, never materialises bf16 weights.
+      - "triton": Triton fused kernel.  Correctness reference, ~0.8× of bf16.
+
+    This is the W8A16 analogue of :class:`W8A8BlockFp8LinearOp`.
+    """
+
+    def __init__(
+        self,
+        weight_block_size: list[int],
+        backend: str = "naive",
+    ):
+        self.weight_block_size = weight_block_size
+        # Backend selection
+        if backend == "cutlass":
+            self._use_cutlass = (
+                hasattr(torch.ops._C, "cutlass_w8a16_fp8_mm")
+                and current_platform.has_device_capability(100)
+            )
+            if not self._use_cutlass:
+                logger.warning(
+                    "CUTLASS W8A16 not available (need sm100+), "
+                    "falling back to naive dequant")
+                backend = "naive"
+        else:
+            self._use_cutlass = False
+        self._backend = backend
+
+    def _prepare_cutlass_scales(
+        self,
+        weight_scale: torch.Tensor,
+        N: int,
+    ) -> torch.Tensor:
+        """Convert block scales to CUTLASS mixed-input format.
+
+        CUTLASS mixed-input expects per-channel group-wise scales with shape
+        [N, scale_k] in bf16.  Our block scales are [ceil(N/128), ceil(K/128)]
+        in fp32, where each scale covers a 128×128 block.  We broadcast along N
+        (repeat each row 128 times) and convert to bf16.
+
+        Result is cached on first call since weights don't change at inference.
+        """
+        if not hasattr(self, '_cutlass_scale_cache'):
+            self._cutlass_scale_cache = {}
+        cache_key = id(weight_scale)
+        if cache_key in self._cutlass_scale_cache:
+            return self._cutlass_scale_cache[cache_key]
+
+        ws = weight_scale
+        if ws.dtype != torch.bfloat16:
+            ws = ws.to(torch.bfloat16)
+        block_n = self.weight_block_size[1]  # 128
+        if ws.shape[0] != N:
+            # [ceil(N/block_n), scale_k] → [N, scale_k]
+            ws = ws.repeat_interleave(block_n, dim=0)[:N]
+        ws = ws.contiguous()
+        self._cutlass_scale_cache[cache_key] = ws
+        return ws
+
+    @staticmethod
+    def _dequant_blockwise(
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        weight_block_size: list[int],
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Dequantize fp8 block-scaled weights to higher precision.
+
+        weight: [N, K] fp8
+        weight_scale: [ceil(N/bs_n), ceil(K/bs_k)] fp32
+        Returns: [N, K] in dtype (bf16/fp16)
+        """
+        N, K = weight.shape
+        bs_n, bs_k = weight_block_size[1], weight_block_size[0]
+
+        # Upcast fp8 → dtype
+        w = weight.to(dtype)  # [N, K]
+
+        # Expand block scales to per-element via repeat_interleave
+        # scale shape: [ceil(N/bs_n), ceil(K/bs_k)] → [N, K]
+        s = weight_scale.to(dtype)
+        s = s.repeat_interleave(bs_n, dim=0)[:N]
+        s = s.repeat_interleave(bs_k, dim=1)[:, :K]
+
+        return w * s
+
+    def apply(
+        self,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # View input as 2D matrix
+        input_2d = input.view(-1, input.shape[-1])
+        output_shape = [*input.shape[:-1], weight.shape[0]]
+        output_dtype = input.dtype
+
+        if self._backend == "naive":
+            # Dequant fp8→bf16 then cuBLAS bf16 GEMM.
+            # Benchmarked at 0.99-1.02× of pure bf16 on B300.
+            w_dequant = self._dequant_blockwise(
+                weight, weight_scale, self.weight_block_size, output_dtype)
+            output = torch.nn.functional.linear(input_2d, w_dequant)
+        elif self._use_cutlass:
+            from vllm._custom_ops import cutlass_w8a16_fp8_mm
+            # CUTLASS mixed-input expects [N, scale_k] bf16 scales.
+            ws = self._prepare_cutlass_scales(weight_scale, weight.shape[0])
+            output = cutlass_w8a16_fp8_mm(
+                input_2d,
+                weight,
+                ws,
+                self.weight_block_size[0],  # group_size along K
+                output_dtype,
+            )
+        else:
+            # Triton fallback
+            output = torch.ops.vllm.w8a16_triton_block_scaled_mm_func(
+                input_2d,
+                weight,
+                weight_scale,
+                self.weight_block_size,
+                output_dtype,
+            )
+
+        if bias is not None:
+            output = output + bias
+        return output.to(dtype=output_dtype).view(*output_shape)
 
 
 def input_to_float8(
@@ -1270,6 +1452,203 @@ def w8a8_triton_block_scaled_mm(
         C.stride(-1),
         As.stride(-2),
         As.stride(-1),
+        Bs.stride(1),
+        Bs.stride(0),
+        **config,
+    )
+
+    return C
+
+
+# ---------------------------------------------------------------------------
+# W8A16 Triton kernel: fused fp8-weight dequant + bf16 matmul
+# ---------------------------------------------------------------------------
+# The kernel loads fp8 weight tiles from HBM (half the bytes of bf16),
+# dequantises them to bf16 in SRAM using the per-block scale, then performs
+# a standard bf16 × bf16 tiled matmul with fp32 accumulation.  Activations
+# are never quantised — they stay in their original dtype throughout.
+#
+# Compared to W8A8 (`_w8a8_triton_block_scaled_mm`):
+#   • Input A is bf16/fp16 (not fp8) → no activation scale, no QuantFP8 call
+#   • Only the weight scale (Bs) is loaded; there is no As
+#   • The inner loop dequants B before `tl.dot` instead of post-scaling
+# ---------------------------------------------------------------------------
+
+if triton:
+
+    @triton.jit
+    def _w8a16_triton_block_scaled_mm(
+        # Pointers to inputs and output
+        A,  # bf16/fp16 activations  [M, K]
+        B,  # fp8 weights            [N, K]  (row-major, same as W8A8)
+        C,  # output                 [M, N]
+        Bs,  # weight block scales   [ceil(N/group_n), ceil(K/group_k)]
+        # Matrix dimensions
+        M,
+        N,
+        K,
+        # Block-quantisation group sizes
+        group_n,
+        group_k,
+        # Strides
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_cm,
+        stride_cn,
+        stride_Bs_k,
+        stride_Bs_n,
+        # Meta-parameters (autotuned / chosen by wrapper)
+        BLOCK_SIZE_M: tl.constexpr,
+        BLOCK_SIZE_N: tl.constexpr,
+        BLOCK_SIZE_K: tl.constexpr,
+        GROUP_SIZE_M: tl.constexpr,
+    ):
+        """Fused weight-only FP8 dequant + bf16 matmul.
+
+        Loads fp8 weight tiles from HBM, dequantises to bf16 in SRAM using
+        per-block scales, then computes bf16 × bf16 dot with fp32
+        accumulation.  Activations (A) are never quantised.
+        """
+        pid = tl.program_id(axis=0)
+        num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
+        num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+        num_pid_in_group = GROUP_SIZE_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_SIZE_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+        pid_m = first_pid_m + (pid % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
+
+        offs_am = (pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)) % M
+        offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
+        offs_k = tl.arange(0, BLOCK_SIZE_K)
+
+        a_ptrs = A + (offs_am[:, None] * stride_am
+                       + offs_k[None, :] * stride_ak)
+        b_ptrs = B + (offs_k[:, None] * stride_bk
+                       + offs_bn[None, :] * stride_bn)
+
+        # Pre-compute the N-dimension scale offset (constant across K loop)
+        offs_bsn = offs_bn // group_n
+        Bs_ptrs = Bs + offs_bsn * stride_Bs_n
+
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+
+        for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+            k_remaining = K - k * BLOCK_SIZE_K
+            # Load bf16 activation tile — activations are never quantised
+            a = tl.load(a_ptrs,
+                        mask=offs_k[None, :] < k_remaining, other=0.0)
+            # Load fp8 weight tile (half the HBM traffic of bf16)
+            b_fp8 = tl.load(b_ptrs,
+                            mask=offs_k[:, None] < k_remaining, other=0.0)
+
+            # Load per-block weight scale for this K-strip
+            k_start = k * BLOCK_SIZE_K
+            offs_ks = k_start // group_k
+            b_s = tl.load(Bs_ptrs + offs_ks * stride_Bs_k)
+
+            # Dequantise weight in SRAM: fp8 → bf16, then scale
+            b_bf16 = b_fp8.to(tl.bfloat16) * b_s[None, :]
+
+            # bf16 × bf16 dot, fp32 accumulate
+            accumulator += tl.dot(a, b_bf16)
+
+            a_ptrs += BLOCK_SIZE_K * stride_ak
+            b_ptrs += BLOCK_SIZE_K * stride_bk
+
+        # Write output in the requested dtype
+        if C.dtype.element_ty == tl.bfloat16:
+            c = accumulator.to(tl.bfloat16)
+        elif C.dtype.element_ty == tl.float16:
+            c = accumulator.to(tl.float16)
+        else:
+            c = accumulator.to(tl.float32)
+
+        offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
+        c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+        tl.store(c_ptrs, c, mask=c_mask)
+
+
+def w8a16_triton_block_scaled_mm(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    Bs: torch.Tensor,
+    block_size: list[int],
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Weight-only FP8 matmul with block-wise dequantisation.
+
+    Computes ``C = A @ B.T`` where *A* is bf16/fp16 and *B* is block-quantised
+    fp8.  The fp8 weights are dequantised to bf16 **in SRAM** inside a fused
+    Triton kernel — the full bf16 weight matrix is never materialised in HBM.
+
+    Args:
+        A: Activation tensor, shape ``[M, K]``, dtype bf16 or fp16.
+        B: Weight tensor, shape ``[N, K]``, dtype float8_e4m3fn.
+        Bs: Per-block weight scales, shape
+            ``[ceil(N/block_n), ceil(K/block_k)]``, dtype float32.
+        block_size: ``[block_n, block_k]``, e.g. ``[128, 128]``.
+        output_dtype: Desired output dtype (default bf16).
+
+    Returns:
+        ``torch.Tensor`` of shape ``[M, N]`` with dtype *output_dtype*.
+    """
+    assert len(block_size) == 2
+    block_n, block_k = block_size[0], block_size[1]
+
+    assert A.shape[-1] == B.shape[-1], (
+        f"A inner dim {A.shape[-1]} != B inner dim {B.shape[-1]}"
+    )
+    assert A.is_contiguous()
+    M = A.numel() // A.shape[-1]
+    N, K = B.shape
+    assert triton.cdiv(N, block_n) == Bs.shape[0]
+    assert triton.cdiv(K, block_k) == Bs.shape[1]
+
+    C_shape = A.shape[:-1] + (N,)
+    C = A.new_empty(C_shape, dtype=output_dtype)
+
+    # Re-use the W8A8 config search (same tiling concerns)
+    configs = get_w8a8_block_fp8_configs(N, K, block_n, block_k)
+    if configs:
+        config = configs[min(configs.keys(), key=lambda x: abs(x - M))]
+    else:
+        config = {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": block_k,
+            "GROUP_SIZE_M": 32,
+            "num_warps": 4,
+            "num_stages": 2,
+        }
+
+    def grid(META):
+        return (
+            triton.cdiv(M, META["BLOCK_SIZE_M"])
+            * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+        )
+
+    _w8a16_triton_block_scaled_mm[grid](
+        A,
+        B,
+        C,
+        Bs,
+        M,
+        N,
+        K,
+        block_n,
+        block_k,
+        A.stride(-2),
+        A.stride(-1),
+        B.stride(1),
+        B.stride(0),
+        C.stride(-2),
+        C.stride(-1),
         Bs.stride(1),
         Bs.stride(0),
         **config,

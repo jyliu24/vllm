@@ -1544,6 +1544,46 @@ if hasattr(torch.ops._C, "cutlass_w4a8_mm"):
         return torch.empty((m, n), device=a.device, dtype=out_dtype)
 
 
+def cutlass_w8a16_fp8_mm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    b_scales: torch.Tensor,
+    group_size: int,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """W8A16 block-scaled FP8 GEMM: D = A_bf16 × dequant(B_fp8, B_scales).
+
+    No activation quantization — bf16 activations go straight to tensor cores.
+    FP8 weights are dequantized in SRAM (registers), never materialized in HBM.
+
+    Args:
+        a: [M, K] bf16 activations, row-major
+        b: [N, K] fp8 weights, col-major (contiguous along K)
+        b_scales: [ceil(N/128), ceil(K/group_size)] fp32 block scales
+        group_size: scale block size along K (typically 128)
+        out_dtype: output dtype (bf16 or fp16)
+
+    Returns:
+        [M, N] tensor in out_dtype
+    """
+    out = torch.empty((a.size(0), b.size(0)), dtype=out_dtype, device=a.device)
+    torch.ops._C.cutlass_w8a16_fp8_mm(out, a, b, b_scales, group_size)
+    return out
+
+
+if hasattr(torch.ops._C, "cutlass_w8a16_fp8_mm"):
+
+    @register_fake("_C::cutlass_w8a16_fp8_mm")
+    def cutlass_w8a16_fp8_mm_fake(
+        out: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        b_scales: torch.Tensor,
+        group_size: int,
+    ) -> None:
+        pass
+
+
 def cutlass_pack_scale_fp8(scales: torch.Tensor) -> torch.Tensor:
     return torch.ops._C.cutlass_pack_scale_fp8(scales)
 

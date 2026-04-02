@@ -158,6 +158,17 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
   // of the given capability
   ops.def("cutlass_scaled_mm_supports_fp4(int cuda_device_capability) -> bool");
 
+  // CUTLASS w8a16 block-scaled FP8 GEMM (weight-only quantization)
+  // D_bf16 = A_bf16 × dequant(B_fp8, B_scales)
+  ops.def(
+      "cutlass_w8a16_fp8_mm("
+      "   Tensor! out,"
+      "   Tensor a,"
+      "   Tensor b,"
+      "   Tensor b_scales,"
+      "   int group_size"
+      ") -> ()");
+
   // CUTLASS w4a8 GEMM
   ops.def(
       "cutlass_w4a8_mm("

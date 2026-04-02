@@ -799,6 +799,28 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   endif()
 
   #
+  # W8A16 block-scaled FP8 GEMM (weight-only quantization) — sm100 only
+  # Uses CUTLASS mixed-input builder for fp8 weights × bf16 activations
+  #
+  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 13.0)
+    cuda_archs_loose_intersection(W8A16_ARCHS "10.0f;11.0f" "${CUDA_ARCHS}")
+  else()
+    cuda_archs_loose_intersection(W8A16_ARCHS "10.0a;10.1a;10.3a" "${CUDA_ARCHS}")
+  endif()
+  if(${CMAKE_CUDA_COMPILER_VERSION} VERSION_GREATER_EQUAL 12.8 AND W8A16_ARCHS)
+    set(SRCS
+      "csrc/libtorch_stable/quantization/w8a16/w8a16_fp8_gemm_entry.cu"
+    )
+    set_gencode_flags_for_srcs(
+      SRCS "${SRCS}"
+      CUDA_ARCHS "${W8A16_ARCHS}")
+    list(APPEND VLLM_STABLE_EXT_SRC "${SRCS}")
+    message(STATUS "Building W8A16 FP8 kernels for archs: ${W8A16_ARCHS}")
+  else()
+    message(STATUS "Not building W8A16 FP8 kernels (requires sm100+ and CUDA >= 12.8)")
+  endif()
+
+  #
   # For the cutlass_scaled_mm kernels we want to build the c2x (CUTLASS 2.x)
   # kernels for the remaining archs that are not already built for 3x.
   # (Build 8.9 for FP8)
